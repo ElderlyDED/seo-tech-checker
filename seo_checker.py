@@ -3,6 +3,8 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 from typing import Optional, Dict, Any, Set
 import argparse
+import json
+import csv
 from colorama import init, Fore, Style
 
 # Initialize colorama for cross-platform color support
@@ -12,7 +14,8 @@ class SEOScanner:
     """Base class for SEO scanning a website."""
 
     def __init__(self, start_url: str, timeout: int = 10, max_pages: int = 50):
-        self.start_url = start_url
+        # Normalize start URL by stripping trailing slash
+        self.start_url = start_url.rstrip('/')
         self.timeout = timeout
         self.max_pages = max_pages
         self.session = requests.Session()
@@ -21,7 +24,7 @@ class SEOScanner:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'
         })
         self.visited_urls: Set[str] = set()
-        self.urls_to_visit: Set[str] = {start_url}
+        self.urls_to_visit: Set[str] = {self.start_url}
         self.results: list[Dict[str, Any]] = []
 
     def fetch_page(self, url: str) -> Optional[requests.Response]:
@@ -42,6 +45,16 @@ class SEOScanner:
             print(f"{Fore.RED}[Error] An error occurred while fetching {url}: {e}{Style.RESET_ALL}")
             return None
 
+    def normalize_url(self, url: str) -> str:
+        """Removes fragments and trailing slashes for consistent URL comparison."""
+        # Remove fragments
+        url = url.split('#')[0]
+        # Remove trailing slash unless it's the root domain (e.g., http://example.com/)
+        parsed = urlparse(url)
+        if parsed.path == '/' and not parsed.query:
+            return url # Keep root slash to avoid malformed urls in some edge cases
+        return url.rstrip('/')
+
     def extract_links(self, html: str, base_url: str) -> Set[str]:
         """
         Extracts all internal links from the HTML page.
@@ -54,41 +67,53 @@ class SEOScanner:
         for a_tag in soup.find_all('a', href=True):
             href = a_tag['href']
             # Ignore anchor links and mailto/javascript
-            if href.startswith(('#', 'mailto:', 'javascript:')):
+            if href.startswith(('#', 'mailto:', 'javascript:', 'tel:')):
                 continue
             
             absolute_url = urljoin(base_url, href)
+            absolute_url = self.normalize_url(absolute_url)
             
             # Keep only internal links
             if urlparse(absolute_url).netloc == base_domain:
-                # Remove fragments from the final URL
-                absolute_url = absolute_url.split('#')[0]
                 links.add(absolute_url)
                 
         return links
 
-    def check_canonical(self, html: str, current_url: str) -> Dict[str, Any]:
+    def check_seo_elements(self, html: str, current_url: str) -> Dict[str, Any]:
         """
-        Validates the <link rel="canonical"> tag on the page.
-        Returns a dictionary with the presence status, canonical URL and a match boolean.
+        Extracts title, meta description, H1, and validates canonical tag.
         """
         soup = BeautifulSoup(html, 'html.parser')
+        
+        # Canonical Tag
         canonical_tag = soup.find('link', rel='canonical')
-        
-        if not canonical_tag or not canonical_tag.get('href'):
-            return {'present': False, 'url': None, 'matches_current': False}
-            
-        canonical_url = canonical_tag['href']
-        
-        # Sometimes canonicals are relative, ensure absolute for comparison
-        absolute_canonical = urljoin(current_url, canonical_url)
-        
-        matches = absolute_canonical == current_url
-        
+        canonical_info = {'present': False, 'url': None, 'matches_current': False}
+        if canonical_tag and canonical_tag.get('href'):
+            canonical_url = canonical_tag['href']
+            absolute_canonical = self.normalize_url(urljoin(current_url, canonical_url))
+            canonical_info = {
+                'present': True,
+                'url': absolute_canonical,
+                'matches_current': absolute_canonical == self.normalize_url(current_url)
+            }
+
+        # Title Tag
+        title_tag = soup.find('title')
+        title = title_tag.text.strip() if title_tag else None
+
+        # Meta Description
+        meta_desc_tag = soup.find('meta', attrs={'name': 'description'})
+        meta_desc = meta_desc_tag.get('content', '').strip() if meta_desc_tag else None
+
+        # Main H1
+        h1_tag = soup.find('h1')
+        h1 = h1_tag.text.strip() if h1_tag else None
+
         return {
-            'present': True,
-            'url': absolute_canonical,
-            'matches_current': matches
+            'canonical': canonical_info,
+            'title': title,
+            'meta_description': meta_desc,
+            'h1': h1
         }
 
     def crawl(self):
@@ -114,7 +139,11 @@ class SEOScanner:
                 self.results.append({
                     'url': current_url,
                     'status': 'Failed',
-                    'canonical': None
+                    'canonical_present': False,
+                    'canonical_matches': False,
+                    'title': None,
+                    'meta_description': None,
+                    'h1': None
                 })
                 print(f"[{Fore.RED}FAILED{Style.RESET_ALL}]")
                 continue
@@ -126,22 +155,40 @@ class SEOScanner:
             page_data = {
                 'url': current_url,
                 'status': status_code,
-                'canonical': None
+                'canonical_present': False,
+                'canonical_matches': False,
+                'title': None,
+                'meta_description': None,
+                'h1': None
             }
 
-            if 'text/html' in response.headers.get('Content-Type', ''):
+            content_type = response.headers.get('Content-Type', '').lower()
+            if 'text/html' in content_type:
                 html_content = response.text
                 
-                # Check canonical
-                canonical_info = self.check_canonical(html_content, current_url)
-                page_data['canonical'] = canonical_info
+                # Check SEO elements
+                seo_data = self.check_seo_elements(html_content, current_url)
                 
-                if canonical_info['present'] and not canonical_info['matches_current']:
+                # Update page data
+                page_data['canonical_present'] = seo_data['canonical']['present']
+                page_data['canonical_matches'] = seo_data['canonical']['matches_current']
+                page_data['title'] = seo_data['title']
+                page_data['meta_description'] = seo_data['meta_description']
+                page_data['h1'] = seo_data['h1']
+                
+                # Print Canoncial info
+                if seo_data['canonical']['present'] and not seo_data['canonical']['matches_current']:
                      print(f"[{Fore.YELLOW}Canonical Mismatch{Style.RESET_ALL}]", end=" ")
-                elif not canonical_info['present']:
+                elif not seo_data['canonical']['present']:
                      print(f"[{Fore.YELLOW}Missing Canonical{Style.RESET_ALL}]", end=" ")
                 else:
                      print(f"[{Fore.GREEN}Canonical OK{Style.RESET_ALL}]", end=" ")
+
+                # Print missing Title/H1 warnings
+                if not seo_data['title']:
+                    print(f"[{Fore.RED}Missing Title{Style.RESET_ALL}]", end=" ")
+                if not seo_data['h1']:
+                    print(f"[{Fore.YELLOW}Missing H1{Style.RESET_ALL}]", end=" ")
 
                 # Extract new links
                 new_links = self.extract_links(html_content, current_url)
@@ -157,11 +204,32 @@ class SEOScanner:
         print(f"\n{Style.BRIGHT}{Fore.CYAN}Scan completed!{Style.RESET_ALL}")
         print(f"Total pages scanned: {len(self.visited_urls)}")
 
+    def export_results(self, filename: str):
+        """Exports the scan results to a JSON or CSV file."""
+        if not self.results:
+            print(f"{Fore.YELLOW}No results to export.{Style.RESET_ALL}")
+            return
+            
+        if filename.endswith('.json'):
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(self.results, f, indent=4, ensure_ascii=False)
+            print(f"{Fore.GREEN}Results exported to {filename}{Style.RESET_ALL}")
+        elif filename.endswith('.csv'):
+            keys = self.results[0].keys()
+            with open(filename, 'w', newline='', encoding='utf-8') as f:
+                dict_writer = csv.DictWriter(f, fieldnames=keys)
+                dict_writer.writeheader()
+                dict_writer.writerows(self.results)
+            print(f"{Fore.GREEN}Results exported to {filename}{Style.RESET_ALL}")
+        else:
+            print(f"{Fore.RED}Unsupported file format. Please use .json or .csv{Style.RESET_ALL}")
+
 def main():
     parser = argparse.ArgumentParser(description="SEO Tech Checker - A CLI tool for technical SEO audits.")
     parser.add_argument("url", help="The starting URL to scan (e.g., https://example.com)")
     parser.add_argument("-m", "--max-pages", type=int, default=50, help="Maximum number of pages to crawl (default: 50)")
     parser.add_argument("-t", "--timeout", type=int, default=10, help="Request timeout in seconds (default: 10)")
+    parser.add_argument("-e", "--export", type=str, help="Export results to a file (e.g., results.json or results.csv)")
 
     args = parser.parse_args()
 
@@ -173,8 +241,13 @@ def main():
     scanner = SEOScanner(start_url=args.url, timeout=args.timeout, max_pages=args.max_pages)
     try:
         scanner.crawl()
+        if args.export:
+            scanner.export_results(args.export)
     except KeyboardInterrupt:
          print(f"\n{Fore.YELLOW}Scan interrupted by user.{Style.RESET_ALL}")
+         if args.export:
+             print(f"{Fore.CYAN}Exporting partial results...{Style.RESET_ALL}")
+             scanner.export_results(args.export)
 
 if __name__ == '__main__':
     main()
